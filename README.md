@@ -8,15 +8,15 @@ Two animated wallpapers for the **iPhone Duo**, inspired by the macOS screensave
 
 ## The wallpapers
 
-**Drift** is a GPU stable-fluids simulation (advection, vorticity confinement, Jacobi pressure projection) with smoke lit like brushed metal. It has nine color schemes based on the screensaver's options: Space Gray (the default), Silver, Gold, Rose Gold, Classic Gold, Blue Hues, Green Hues, Red Hues and Spectrum.
+**Drift** is a dense field of short, lit 3D rods combed by a slowly evolving curl-noise flow. In drifting patches the rods tip toward the viewer, so the swirl reads as a sculpted surface: each rod is shaded as a capped cylinder with a bright head and a tail that fades into the dark. It has nine color schemes based on the screensaver's options: Space Gray (the default), Silver, Gold, Rose Gold, Classic Gold, Blue Hues, Green Hues, Red Hues and Spectrum.
 
-**Arabesque** is a kaleidoscopic ornament made of shaded discs, drawn into a feedback buffer that zooms, rotates, blurs and fades. Its presets use the screensaver's own parameter set (`speed, size, sizeVariation, sizeFrequency, sizeNoise, saturation, luminosity, feedbackScale, feedbackBlur, feedbackMix, feedbackLum`) plus a symmetry order. **Auto-cycle** blends to a new preset every 40 s.
+**Arabesque** is a lattice of glowing bokeh discs seen in perspective. The discs light up in sequences (Wave, Rows, Columns, Rings, Checker, Twinkle, Diagonal), and lit discs lunge toward the viewer, leaving soft streaks that radiate from the vanishing point. Focus drifts with depth, and the color gradient slowly turns and shifts across the grid. **Auto-cycle** crossfades to a new sequence every 9 s.
 
 ## Motion effects
 
-- **Continuous animation**: both simulations run at 60 fps.
-- **Touch**: drag to stir Drift's fluid, or paint symmetric beads into Arabesque.
-- **Tilt parallax**: CoreMotion gravity shifts the image, moves Drift's highlight and makes its smoke flow downhill. In Arabesque, tilt swings the feedback center. A deeper echo layer adds depth. The Simulator has no gyro, so it uses a gentle synthetic sway instead.
+- **Continuous animation**: both wallpapers render at 60 fps.
+- **Touch**: drag to comb Drift's rods along your finger, or light up and pull forward the discs under it in Arabesque.
+- **Tilt parallax**: CoreMotion gravity moves Drift's rods by depth layer and swings its highlight. In Arabesque it moves the camera, so lit discs shift against the grid. The Simulator has no gyro, so it uses a gentle synthetic sway instead.
 
 ## iPhone Duo displays
 
@@ -59,8 +59,8 @@ DuoWalls/
   UI/ContentView.swift              controls, palette swatches, export UI
   Rendering/Shaders.metal           fluid kernels, feedback kernel, display shaders
   Rendering/MetalContext.swift      device, pipelines, shared types
-  Rendering/DriftRenderer.swift     fluid sim + palettes
-  Rendering/ArabesqueRenderer.swift feedback ornament + presets
+  Rendering/DriftRenderer.swift     instanced rod field + palettes
+  Rendering/ArabesqueRenderer.swift bokeh disc lattice + sequences
   Rendering/WallpaperView.swift     MTKView, touches, CoreMotion
   Export/LivePhotoExporter.swift    offscreen render → JPEG + MOV → Photos
 ```

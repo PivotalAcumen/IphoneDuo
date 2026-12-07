@@ -37,17 +37,35 @@ final class MetalContext: @unchecked Sendable {
         return p
     }
 
-    func render(fragment: String) -> MTLRenderPipelineState {
+    enum Blend { case premultipliedOver, additive }
+
+    /// Pipeline for instanced geometry drawn straight into the drawable.
+    func render(vertex: String, fragment: String, blend: Blend) -> MTLRenderPipelineState {
+        let key = "\(vertex)|\(fragment)|\(blend)"
         lock.lock(); defer { lock.unlock() }
-        if let p = renderCache[fragment] { return p }
+        if let p = renderCache[key] { return p }
         let d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        d.vertexFunction = library.makeFunction(name: vertex)
         d.fragmentFunction = library.makeFunction(name: fragment)
-        d.colorAttachments[0].pixelFormat = Self.pixelFormat
-        guard let p = try? device.makeRenderPipelineState(descriptor: d) else {
-            fatalError("Missing fragment function \(fragment)")
+        let ca = d.colorAttachments[0]!
+        ca.pixelFormat = Self.pixelFormat
+        ca.isBlendingEnabled = true
+        ca.rgbBlendOperation = .add
+        ca.alphaBlendOperation = .add
+        ca.sourceRGBBlendFactor = .one
+        ca.sourceAlphaBlendFactor = .one
+        switch blend {
+        case .premultipliedOver:
+            ca.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        case .additive:
+            ca.destinationRGBBlendFactor = .one
+            ca.destinationAlphaBlendFactor = .one
         }
-        renderCache[fragment] = p
+        guard let p = try? device.makeRenderPipelineState(descriptor: d) else {
+            fatalError("Missing render functions \(vertex) / \(fragment)")
+        }
+        renderCache[key] = p
         return p
     }
 
@@ -102,30 +120,16 @@ struct TouchSample {
     var velocity: SIMD2<Float>
 }
 
-/// Matches `DisplayParams` in Shaders.metal.
+/// Tilt-derived view parameters shared by both wallpapers.
 struct DisplayParams {
     var parallax: SIMD2<Float> = .zero
-    var overscan: Float = 1.06
-    var time: Float = 0
-    var aspect: Float = 1
-    var sheen: Float = 0.3
     var light: SIMD2<Float> = SIMD2(-0.35, -0.5)
-    var background: SIMD4<Float> = .zero
-    var c0: SIMD4<Float> = .zero
-    var c1: SIMD4<Float> = .zero
-    var c2: SIMD4<Float> = .zero
-    var c3: SIMD4<Float> = .zero
-    var c4: SIMD4<Float> = .zero
 
     static func base(input: FrameInput, aspect: Float) -> DisplayParams {
         var d = DisplayParams()
-        d.time = input.time
-        d.aspect = aspect
         if input.parallax {
             d.parallax = input.tilt * 0.045
             d.light = SIMD2(-0.35, -0.5) + input.tilt * 1.4
-        } else {
-            d.overscan = 1.0
         }
         return d
     }
@@ -140,16 +144,44 @@ protocol WallpaperRenderer: AnyObject {
     func display(input: FrameInput, pass: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer)
 }
 
-extension WallpaperRenderer {
-    func drawFullscreen(fragment: String, texture: MTLTexture, params: DisplayParams,
-                        pass: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
-        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
-        var p = params
-        enc.setRenderPipelineState(MetalContext.shared.render(fragment: fragment))
-        enc.setFragmentTexture(texture, index: 0)
-        enc.setFragmentBytes(&p, length: MemoryLayout<DisplayParams>.stride, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        enc.endEncoding()
+/// Matches `Impulse` in Shaders.metal: a decaying touch disturbance in height-normalized
+/// coordinates (x in 0...aspect, y in 0...1, origin top-left).
+struct Impulse {
+    var pos: SIMD2<Float>
+    var vel: SIMD2<Float>
+    var strength: Float
+    var radius: Float
+    var pad: SIMD2<Float> = .zero
+}
+
+/// Turns touch samples into a short trail of fading impulses.
+struct ImpulseTrail {
+    private(set) var items: [Impulse] = []
+    var radius: Float = 0.08
+    var decay: Float = 1.4
+    var capacity = 32
+
+    mutating func update(touches: [TouchSample], aspect: Float, dt: Float) {
+        let k = expf(-dt * decay)
+        items = items.compactMap { var i = $0; i.strength *= k; return i.strength > 0.03 ? i : nil }
+        for t in touches {
+            let pos = SIMD2(t.position.x * aspect, t.position.y)
+            let vel = SIMD2(t.velocity.x * aspect, t.velocity.y)
+            items.append(Impulse(pos: pos, vel: vel, strength: 1, radius: radius))
+        }
+        if items.count > capacity { items.removeFirst(items.count - capacity) }
+    }
+
+    /// Buffer contents for the shader (never empty, so `setVertexBytes` always has data).
+    var bufferItems: [Impulse] { items.isEmpty ? [Impulse(pos: .zero, vel: .zero, strength: 0, radius: 1)] : items }
+}
+
+extension MTLRenderPassDescriptor {
+    func clearing(to color: SIMD3<Float>) -> MTLRenderPassDescriptor {
+        colorAttachments[0].loadAction = .clear
+        colorAttachments[0].clearColor = MTLClearColor(red: Double(color.x), green: Double(color.y),
+                                                       blue: Double(color.z), alpha: 1)
+        return self
     }
 }
 
@@ -159,12 +191,3 @@ func gridSize(aspect: Float, longSide: Int) -> (Int, Int) {
         : (longSide, max(Int((Float(longSide) / aspect).rounded()), 8))
 }
 
-func hslToRGB(h: Float, s: Float, l: Float) -> SIMD3<Float> {
-    let h = h - floor(h)
-    func f(_ n: Float) -> Float {
-        let k = (n + h * 12).truncatingRemainder(dividingBy: 12)
-        let a = s * min(l, 1 - l)
-        return l - a * max(-1, min(k - 3, 9 - k, 1))
-    }
-    return SIMD3(f(0), f(8), f(4))
-}

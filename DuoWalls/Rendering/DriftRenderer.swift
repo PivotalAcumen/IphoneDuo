@@ -35,208 +35,68 @@ struct DriftPalette: Identifiable, Hashable {
     ]
 }
 
-/// Matches `FluidParams` in Shaders.metal.
-private struct FluidParams {
-    var velSize: SIMD2<Float>
-    var gravity: SIMD2<Float>
-    var dt: Float
-    var time: Float
-    var dissipation: Float
-    var vorticity: Float
-    var buoyancy: Float
-    var ambient: Float
+/// Matches `RodParams` in Shaders.metal.
+private struct RodParams {
+    var grid: SIMD2<Float>
     var aspect: Float
-    var splatCount: UInt32
-}
-
-/// Matches `Splat` in Shaders.metal.
-private struct Splat {
-    var pos: SIMD2<Float>
-    var force: SIMD2<Float>
-    var radius: Float
-    var dye: Float
-    var hue: Float
+    var time: Float
+    var parallax: SIMD2<Float>
+    var light: SIMD2<Float>
+    var spacing: Float
+    var sheen: Float
+    var impulseCount: UInt32
     var pad: Float = 0
+    var c0: SIMD4<Float>
+    var c1: SIMD4<Float>
+    var c2: SIMD4<Float>
+    var c3: SIMD4<Float>
+    var c4: SIMD4<Float>
 }
 
-private struct AdvectParams {
-    var dt: Float
-    var dissipation: Float
-    var fade: Float
-    var pad: Float = 0
-}
-
-/// GPU stable-fluids simulation whose smoke is lit like brushed metal.
+/// A dense field of short, lit 3D rods combed by a slowly evolving curl-noise flow.
+/// Rods tip toward the viewer in drifting patches, so the swirl reads as a sculpted surface.
 final class DriftRenderer: WallpaperRenderer {
     var paletteIndex = 0
 
-    private let ctx = MetalContext.shared
-    private var vel: PingPong!
-    private var pressure: PingPong!
-    private var dye: PingPong!
-    private var curl: MTLTexture!
-    private var divergence: MTLTexture!
-    private var aspect: Float = 0
-    private var needsClear = true
+    /// Rods along the long side of the screen.
+    private let rodsAcrossLongSide: Float = 140
+    private var aspect: Float = 1
     private var simTime: Float = 0
+    private var impulses = ImpulseTrail(radius: 0.09, decay: 0.9)
 
-    private struct Emitter {
-        var freq: SIMD2<Float>
-        var phase: SIMD2<Float>
-        var amp: SIMD2<Float>
-        var hue: Float
-    }
+    func resize(aspect a: Float) { aspect = a }
 
-    private let emitters: [Emitter] = [
-        Emitter(freq: [0.071, 0.053], phase: [0.0, 1.3], amp: [0.42, 0.40], hue: 0.05),
-        Emitter(freq: [0.047, 0.083], phase: [2.1, 0.4], amp: [0.38, 0.42], hue: 0.30),
-        Emitter(freq: [0.089, 0.061], phase: [4.0, 2.9], amp: [0.40, 0.36], hue: 0.55),
-        Emitter(freq: [0.059, 0.043], phase: [5.2, 4.4], amp: [0.36, 0.41], hue: 0.80),
-    ]
-
-    func resize(aspect a: Float) {
-        guard abs(a - aspect) > 0.002 else { return }
-        aspect = a
-        let (vw, vh) = gridSize(aspect: a, longSide: 224)
-        let (dw, dh) = gridSize(aspect: a, longSide: 880)
-        func pair(_ w: Int, _ h: Int, _ f: MTLPixelFormat) -> PingPong {
-            PingPong(read: ctx.makeTexture(width: w, height: h, format: f),
-                     write: ctx.makeTexture(width: w, height: h, format: f))
-        }
-        vel = pair(vw, vh, .rg16Float)
-        pressure = pair(vw, vh, .r16Float)
-        dye = pair(dw, dh, .rgba16Float)
-        curl = ctx.makeTexture(width: vw, height: vh, format: .r16Float)
-        divergence = ctx.makeTexture(width: vw, height: vh, format: .r16Float)
-        needsClear = true
-    }
-
-    private func emitterState(_ e: Emitter, t: Float) -> (SIMD2<Float>, SIMD2<Float>) {
-        let p = SIMD2<Float>(0.5 + e.amp.x * sin(e.freq.x * t * 6.283 + e.phase.x) * 0.85
-                                 + 0.08 * sin(e.freq.y * t * 14.1 + e.phase.y),
-                             0.5 + e.amp.y * sin(e.freq.y * t * 6.283 + e.phase.y) * 0.85
-                                 + 0.08 * cos(e.freq.x * t * 11.3 + e.phase.x))
-        let dt: Float = 0.05
-        let p2 = SIMD2<Float>(0.5 + e.amp.x * sin(e.freq.x * (t + dt) * 6.283 + e.phase.x) * 0.85
-                                  + 0.08 * sin(e.freq.y * (t + dt) * 14.1 + e.phase.y),
-                              0.5 + e.amp.y * sin(e.freq.y * (t + dt) * 6.283 + e.phase.y) * 0.85
-                                  + 0.08 * cos(e.freq.x * (t + dt) * 11.3 + e.phase.x))
-        let d = p2 - p
-        let len = max(simd_length(d), 1e-5)
-        return (p, d / len)
-    }
-
-    func step(input: FrameInput, commandBuffer cb: MTLCommandBuffer) {
-        guard vel != nil else { return }
-        if needsClear {
-            ctx.clear([vel.read, vel.write, pressure.read, pressure.write, dye.read, dye.write, curl, divergence],
-                      commandBuffer: cb)
-            needsClear = false
-        }
-        let dt = min(max(input.dt, 1.0 / 240), 1.0 / 30)
+    func step(input: FrameInput, commandBuffer: MTLCommandBuffer) {
+        let dt = min(max(input.dt, 1.0 / 240), 1.0 / 20)
         simTime += dt
-        let velSize = SIMD2<Float>(Float(vel.read.width), Float(vel.read.height))
-
-        var splats: [Splat] = []
-        for (i, e) in emitters.enumerated() {
-            let (p, dir) = emitterState(e, t: simTime + Float(i) * 7)
-            // Push along the path with a slight sideways swirl.
-            let swirl = SIMD2<Float>(-dir.y, dir.x) * 0.35 * sin(simTime * 0.21 + Float(i))
-            let force = (dir + swirl) * 260 * dt
-            let hue = e.hue + 0.06 * sin(simTime * 0.05 + Float(i))
-            splats.append(Splat(pos: p, force: force, radius: 0.022, dye: 2.2 * dt, hue: hue))
-        }
-        for t in input.touches.prefix(8) {
-            let force = t.velocity * velSize * 0.9 * min(dt * 60, 1.5)
-            let speed = simd_length(t.velocity)
-            splats.append(Splat(pos: t.position, force: force, radius: 0.035,
-                                dye: min(0.15 + speed * 0.4, 1.2) * dt * 6,
-                                hue: fmodf(simTime * 0.02 + t.position.x * 0.5, 1)))
-        }
-
-        var params = FluidParams(velSize: velSize,
-                                 gravity: input.tilt * 90,
-                                 dt: dt, time: simTime,
-                                 dissipation: 1, vorticity: 22, buoyancy: 1,
-                                 ambient: 7, aspect: aspect,
-                                 splatCount: UInt32(splats.count))
-        if splats.isEmpty { splats.append(Splat(pos: .zero, force: .zero, radius: 1, dye: 0, hue: 0)) }
-
-        guard let enc = cb.makeComputeCommandEncoder() else { return }
-        let vw = vel.read.width, vh = vel.read.height
-        let pLen = MemoryLayout<FluidParams>.stride
-        let sLen = MemoryLayout<Splat>.stride * splats.count
-
-        // Curl
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(curl, index: 1)
-        ctx.dispatch(enc, ctx.compute("driftCurl"), width: vw, height: vh)
-
-        // Forces + velocity splats
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(curl, index: 1)
-        enc.setTexture(dye.read, index: 2)
-        enc.setTexture(vel.write, index: 3)
-        enc.setBytes(&params, length: pLen, index: 0)
-        enc.setBytes(splats, length: sLen, index: 1)
-        ctx.dispatch(enc, ctx.compute("driftForces"), width: vw, height: vh)
-        vel.swap()
-
-        // Advect velocity
-        var adv = AdvectParams(dt: dt, dissipation: powf(0.55, dt), fade: 0)
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(vel.read, index: 1)
-        enc.setTexture(vel.write, index: 2)
-        enc.setBytes(&adv, length: MemoryLayout<AdvectParams>.stride, index: 0)
-        ctx.dispatch(enc, ctx.compute("driftAdvect"), width: vw, height: vh)
-        vel.swap()
-
-        // Projection
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(divergence, index: 1)
-        ctx.dispatch(enc, ctx.compute("driftDivergence"), width: vw, height: vh)
-        let jacobi = ctx.compute("driftJacobi")
-        for _ in 0..<22 {
-            enc.setTexture(pressure.read, index: 0)
-            enc.setTexture(divergence, index: 1)
-            enc.setTexture(pressure.write, index: 2)
-            ctx.dispatch(enc, jacobi, width: vw, height: vh)
-            pressure.swap()
-        }
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(pressure.read, index: 1)
-        enc.setTexture(vel.write, index: 2)
-        ctx.dispatch(enc, ctx.compute("driftGradient"), width: vw, height: vh)
-        vel.swap()
-
-        // Advect dye
-        var dyeAdv = AdvectParams(dt: dt, dissipation: powf(0.80, dt), fade: 0.004 * dt)
-        enc.setTexture(vel.read, index: 0)
-        enc.setTexture(dye.read, index: 1)
-        enc.setTexture(dye.write, index: 2)
-        enc.setBytes(&dyeAdv, length: MemoryLayout<AdvectParams>.stride, index: 0)
-        ctx.dispatch(enc, ctx.compute("driftAdvect"), width: dye.read.width, height: dye.read.height)
-        dye.swap()
-
-        // Inject dye
-        enc.setTexture(dye.read, index: 0)
-        enc.setTexture(dye.write, index: 1)
-        enc.setBytes(&params, length: pLen, index: 0)
-        enc.setBytes(splats, length: sLen, index: 1)
-        ctx.dispatch(enc, ctx.compute("driftDyeSplat"), width: dye.read.width, height: dye.read.height)
-        dye.swap()
-
-        enc.endEncoding()
+        impulses.update(touches: input.touches, aspect: aspect, dt: dt)
     }
 
     func display(input: FrameInput, pass: MTLRenderPassDescriptor, commandBuffer: MTLCommandBuffer) {
-        guard dye != nil else { return }
         let pal = DriftPalette.all[min(max(paletteIndex, 0), DriftPalette.all.count - 1)]
-        var d = DisplayParams.base(input: input, aspect: aspect)
-        d.background = SIMD4(pal.background, 1)
-        d.sheen = pal.sheen
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass.clearing(to: pal.background))
+        else { return }
+
+        let base = DisplayParams.base(input: input, aspect: aspect)
+        let spacing = max(aspect, 1) / rodsAcrossLongSide
+        let cols = (aspect / spacing).rounded(.up) + 4
+        let rows = (1 / spacing).rounded(.up) + 4
         let c = pal.colors.map { SIMD4($0, 1) }
-        (d.c0, d.c1, d.c2, d.c3, d.c4) = (c[0], c[1], c[2], c[3], c[4])
-        drawFullscreen(fragment: "driftDisplay", texture: dye.read, params: d, pass: pass, commandBuffer: commandBuffer)
+        let imps = impulses.bufferItems
+        var params = RodParams(grid: SIMD2(cols, rows), aspect: aspect, time: simTime,
+                               parallax: base.parallax, light: base.light,
+                               spacing: spacing, sheen: pal.sheen,
+                               impulseCount: UInt32(impulses.items.count),
+                               c0: c[0], c1: c[1], c2: c[2], c3: c[3], c4: c[4])
+
+        enc.setRenderPipelineState(MetalContext.shared.render(vertex: "driftRodVertex",
+                                                              fragment: "driftRodFragment",
+                                                              blend: .premultipliedOver))
+        enc.setVertexBytes(&params, length: MemoryLayout<RodParams>.stride, index: 0)
+        enc.setVertexBytes(imps, length: MemoryLayout<Impulse>.stride * imps.count, index: 1)
+        enc.setFragmentBytes(&params, length: MemoryLayout<RodParams>.stride, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                           instanceCount: Int(cols * rows))
+        enc.endEncoding()
     }
 }
