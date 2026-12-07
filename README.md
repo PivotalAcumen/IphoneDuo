@@ -66,3 +66,7 @@ DuoWalls/
 ```
 
 *This is a fan project and isn't affiliated with Apple. No Apple screensaver code or artwork is included; everything is reimplemented from scratch.*
+
+## License
+
+MIT — see [LICENSE](LICENSE).
